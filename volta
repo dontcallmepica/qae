@@ -1,0 +1,1049 @@
+--[[
+    Volta UI Library for Roblox (Luau), v0.1.0
+    Single file, no dependencies, standard Roblox APIs only.
+    Executor functions (gethui, writefile, readfile, ...) are used when present and skipped when not.
+
+    API overview
+        local Window  = Volta:CreateWindow({ Title = "My Hub", ToggleKey = Enum.KeyCode.RightShift, Theme = { Accent = Color3.fromRGB(0, 170, 255) } })
+        local Tab     = Window:AddTab("Main")
+        local Section = Tab:AddSection("Movement")
+
+        Section:AddLabel("text")
+        Section:AddButton  { Name, Callback }
+        Section:AddToggle  { Name, Default, Flag, Callback(state) }
+        Section:AddSlider  { Name, Min, Max, Default, Increment, Suffix, Flag, Callback(value) }
+        Section:AddDropdown{ Name, Options, Default, Flag, Callback(option) }
+        Section:AddInput   { Name, Placeholder, Default, Flag, Callback(text, enterPressed) }
+        Section:AddKeybind { Name, Default (Enum.KeyCode), Flag, Callback(keyCode) }
+
+        Window:Notify{ Title, Content, Duration }
+        Window:Destroy()
+        Volta.Flags                -- current values, keyed by Flag name
+        Volta:SaveConfig("name")   -- needs writefile/makefolder
+        Volta:LoadConfig("name")   -- needs readfile/isfile
+
+    Notes
+        Callbacks do not fire for Default values at creation. Config loading does fire them.
+        Every element returns an object with Set(value) and, where it makes sense, Get().
+]]
+
+local Players = game:GetService("Players")
+local UserInputService = game:GetService("UserInputService")
+local TweenService = game:GetService("TweenService")
+local HttpService = game:GetService("HttpService")
+
+local Library = {
+    Version = "0.1.0",
+    Flags = {},
+    _setters = {},
+}
+
+local DefaultTheme = {
+    Background = Color3.fromRGB(16, 16, 22),
+    Surface = Color3.fromRGB(24, 24, 33),
+    Element = Color3.fromRGB(33, 33, 45),
+    ElementHover = Color3.fromRGB(42, 42, 57),
+    Accent = Color3.fromRGB(124, 92, 255),
+    Text = Color3.fromRGB(238, 238, 246),
+    SubText = Color3.fromRGB(150, 150, 172),
+    Stroke = Color3.fromRGB(54, 54, 72),
+}
+
+---------------------------------------------------------------------------
+-- Helpers
+---------------------------------------------------------------------------
+
+local function new(className, props, children)
+    local inst = Instance.new(className)
+    for key, value in pairs(props or {}) do
+        inst[key] = value
+    end
+    for _, child in ipairs(children or {}) do
+        child.Parent = inst
+    end
+    return inst
+end
+
+local function tween(inst, props, duration, style)
+    local info = TweenInfo.new(duration or 0.15, style or Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+    local t = TweenService:Create(inst, info, props)
+    t:Play()
+    return t
+end
+
+local function corner(radius)
+    return new("UICorner", { CornerRadius = UDim.new(0, radius) })
+end
+
+local function stroke(color)
+    return new("UIStroke", { Color = color, Thickness = 1, ApplyStrokeMode = Enum.ApplyStrokeMode.Border })
+end
+
+local function padding(left, top, right, bottom)
+    return new("UIPadding", {
+        PaddingLeft = UDim.new(0, left),
+        PaddingTop = UDim.new(0, top),
+        PaddingRight = UDim.new(0, right),
+        PaddingBottom = UDim.new(0, bottom),
+    })
+end
+
+local function listLayout(gap)
+    return new("UIListLayout", { Padding = UDim.new(0, gap), SortOrder = Enum.SortOrder.LayoutOrder })
+end
+
+local function hover(inst, normal, over)
+    inst.MouseEnter:Connect(function()
+        tween(inst, { BackgroundColor3 = over }, 0.12)
+    end)
+    inst.MouseLeave:Connect(function()
+        tween(inst, { BackgroundColor3 = normal }, 0.12)
+    end)
+end
+
+local function safe(fn, ...)
+    if type(fn) ~= "function" then
+        return
+    end
+    local ok, err = pcall(fn, ...)
+    if not ok then
+        warn("[Volta] callback error: " .. tostring(err))
+    end
+end
+
+-- Tries gethui(), then CoreGui, then PlayerGui. Returns the parent that accepted the gui, or nil.
+local function attach(gui)
+    local candidates = {}
+    if type(gethui) == "function" then
+        local ok, ui = pcall(gethui)
+        if ok and ui then
+            table.insert(candidates, ui)
+        end
+    end
+    table.insert(candidates, game:GetService("CoreGui"))
+    local localPlayer = Players.LocalPlayer
+    local playerGui = localPlayer and localPlayer:FindFirstChildOfClass("PlayerGui")
+    if playerGui then
+        table.insert(candidates, playerGui)
+    end
+    for _, parent in ipairs(candidates) do
+        local ok = pcall(function()
+            gui.Parent = parent
+        end)
+        if ok and gui.Parent == parent then
+            return parent
+        end
+    end
+    return nil
+end
+
+local function makeDraggable(handle, target, connect)
+    local dragging, dragStart, startPos = false, nil, nil
+    handle.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = true
+            dragStart = input.Position
+            startPos = target.Position
+            input.Changed:Connect(function()
+                if input.UserInputState == Enum.UserInputState.End then
+                    dragging = false
+                end
+            end)
+        end
+    end)
+    connect(UserInputService.InputChanged, function(input)
+        if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+            local delta = input.Position - dragStart
+            target.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+        end
+    end)
+end
+
+---------------------------------------------------------------------------
+-- Config
+---------------------------------------------------------------------------
+
+local function configPath(name)
+    local clean = tostring(name):gsub("[^%w_%-]", "")
+    if clean == "" then
+        clean = "default"
+    end
+    return "VoltaUI/" .. clean .. ".json"
+end
+
+function Library:SaveConfig(name)
+    if type(writefile) ~= "function" or type(makefolder) ~= "function" then
+        return false, "this executor does not expose writefile/makefolder"
+    end
+    local ok, err = pcall(function()
+        pcall(makefolder, "VoltaUI")
+        writefile(configPath(name), HttpService:JSONEncode(self.Flags))
+    end)
+    return ok, ok and nil or tostring(err)
+end
+
+function Library:LoadConfig(name)
+    if type(readfile) ~= "function" or type(isfile) ~= "function" then
+        return false, "this executor does not expose readfile/isfile"
+    end
+    local path = configPath(name)
+    if not isfile(path) then
+        return false, "config not found: " .. path
+    end
+    local ok, data = pcall(function()
+        return HttpService:JSONDecode(readfile(path))
+    end)
+    if not ok or type(data) ~= "table" then
+        return false, "config file is not valid JSON"
+    end
+    for flag, value in pairs(data) do
+        local setter = self._setters[flag]
+        if setter then
+            safe(setter, value)
+        end
+    end
+    return true
+end
+
+---------------------------------------------------------------------------
+-- Window
+---------------------------------------------------------------------------
+
+function Library:CreateWindow(options)
+    options = options or {}
+
+    if shared.__VoltaWindow then
+        pcall(function()
+            shared.__VoltaWindow:Destroy()
+        end)
+    end
+    self.Flags = {}
+    self._setters = {}
+
+    local theme = {}
+    for key, value in pairs(DefaultTheme) do
+        theme[key] = value
+    end
+    for key, value in pairs(options.Theme or {}) do
+        theme[key] = value
+    end
+
+    local window = {}
+    local connections = {}
+    local tabs = {}
+    local toggleKey = options.ToggleKey or Enum.KeyCode.RightShift
+
+    local function connect(signal, fn)
+        local connection = signal:Connect(fn)
+        table.insert(connections, connection)
+        return connection
+    end
+
+    local function label(props)
+        local l = new("TextLabel", {
+            BackgroundTransparency = 1,
+            Font = Enum.Font.GothamMedium,
+            TextSize = 13,
+            TextColor3 = theme.Text,
+            TextXAlignment = Enum.TextXAlignment.Left,
+        })
+        for key, value in pairs(props) do
+            l[key] = value
+        end
+        return l
+    end
+
+    local gui = new("ScreenGui", {
+        Name = options.Name or "VoltaUI",
+        ResetOnSpawn = false,
+        ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+        IgnoreGuiInset = true,
+    })
+    if not attach(gui) then
+        gui:Destroy()
+        error("Volta: no valid parent found for the ScreenGui (gethui, CoreGui and PlayerGui all failed)")
+    end
+
+    -- Main frame -----------------------------------------------------------
+    local main = new("Frame", {
+        Name = "Main",
+        Size = UDim2.fromOffset(580, 390),
+        Position = UDim2.new(0.5, -290, 0.5, -195),
+        BackgroundColor3 = theme.Background,
+        BorderSizePixel = 0,
+        Active = true,
+    }, { corner(10), stroke(theme.Stroke) })
+    main.Parent = gui
+
+    local topbar = new("Frame", {
+        Size = UDim2.new(1, 0, 0, 42),
+        BackgroundColor3 = theme.Surface,
+        BorderSizePixel = 0,
+        Active = true,
+    }, { corner(10) })
+    topbar.Parent = main
+    new("Frame", {
+        Position = UDim2.new(0, 0, 1, -10),
+        Size = UDim2.new(1, 0, 0, 10),
+        BackgroundColor3 = theme.Surface,
+        BorderSizePixel = 0,
+    }).Parent = topbar
+
+    new("Frame", {
+        Position = UDim2.new(0, 14, 0.5, -4),
+        Size = UDim2.fromOffset(8, 8),
+        BackgroundColor3 = theme.Accent,
+        BorderSizePixel = 0,
+    }, { new("UICorner", { CornerRadius = UDim.new(1, 0) }) }).Parent = topbar
+
+    label({
+        Text = options.Title or "Volta",
+        Font = Enum.Font.GothamBold,
+        TextSize = 15,
+        Position = UDim2.new(0, 32, 0, 0),
+        Size = UDim2.new(1, -90, 1, 0),
+        Parent = topbar,
+    })
+
+    local closeButton = new("TextButton", {
+        Position = UDim2.new(1, -42, 0, 0),
+        Size = UDim2.fromOffset(42, 42),
+        BackgroundTransparency = 1,
+        Text = "X",
+        Font = Enum.Font.GothamBold,
+        TextSize = 14,
+        TextColor3 = theme.SubText,
+        AutoButtonColor = false,
+    })
+    closeButton.Parent = topbar
+    closeButton.MouseEnter:Connect(function()
+        tween(closeButton, { TextColor3 = Color3.fromRGB(255, 90, 90) }, 0.12)
+    end)
+    closeButton.MouseLeave:Connect(function()
+        tween(closeButton, { TextColor3 = theme.SubText }, 0.12)
+    end)
+    closeButton.MouseButton1Click:Connect(function()
+        main.Visible = false
+    end)
+
+    makeDraggable(topbar, main, connect)
+
+    connect(UserInputService.InputBegan, function(input, processed)
+        if not processed and input.KeyCode == toggleKey then
+            main.Visible = not main.Visible
+        end
+    end)
+
+    -- Sidebar and page area -------------------------------------------------
+    local sidebar = new("Frame", {
+        Position = UDim2.new(0, 0, 0, 42),
+        Size = UDim2.new(0, 150, 1, -42),
+        BackgroundTransparency = 1,
+        BorderSizePixel = 0,
+    }, { padding(8, 8, 8, 8), listLayout(4) })
+    sidebar.Parent = main
+
+    new("Frame", {
+        Position = UDim2.new(0, 150, 0, 42),
+        Size = UDim2.new(0, 1, 1, -52),
+        BackgroundColor3 = theme.Stroke,
+        BorderSizePixel = 0,
+    }).Parent = main
+
+    local pages = new("Frame", {
+        Position = UDim2.new(0, 151, 0, 42),
+        Size = UDim2.new(1, -151, 1, -42),
+        BackgroundTransparency = 1,
+        ClipsDescendants = true,
+    })
+    pages.Parent = main
+
+    local function selectTab(target)
+        for _, t in ipairs(tabs) do
+            local active = (t == target)
+            t.page.Visible = active
+            t.indicator.Visible = active
+            tween(t.button, {
+                BackgroundTransparency = active and 0 or 1,
+                TextColor3 = active and theme.Text or theme.SubText,
+            }, 0.12)
+        end
+    end
+
+    -- Notifications ---------------------------------------------------------
+    local notifyHolder = new("Frame", {
+        AnchorPoint = Vector2.new(1, 1),
+        Position = UDim2.new(1, -16, 1, -16),
+        Size = UDim2.new(0, 280, 1, -32),
+        BackgroundTransparency = 1,
+    }, { new("UIListLayout", {
+        Padding = UDim.new(0, 8),
+        SortOrder = Enum.SortOrder.LayoutOrder,
+        VerticalAlignment = Enum.VerticalAlignment.Bottom,
+    }) })
+    notifyHolder.Parent = gui
+
+    function window:Notify(opts)
+        opts = opts or {}
+        local duration = opts.Duration or 4
+        local card = new("Frame", {
+            Size = UDim2.new(1, 0, 0, 0),
+            AutomaticSize = Enum.AutomaticSize.Y,
+            BackgroundColor3 = theme.Surface,
+            BorderSizePixel = 0,
+        }, { corner(8), stroke(theme.Stroke), padding(12, 10, 12, 8), listLayout(4) })
+
+        label({
+            Text = opts.Title or "Notice",
+            Font = Enum.Font.GothamBold,
+            Size = UDim2.new(1, 0, 0, 16),
+            LayoutOrder = 1,
+            Parent = card,
+        })
+        label({
+            Text = opts.Content or "",
+            TextColor3 = theme.SubText,
+            TextWrapped = true,
+            TextYAlignment = Enum.TextYAlignment.Top,
+            Size = UDim2.new(1, 0, 0, 0),
+            AutomaticSize = Enum.AutomaticSize.Y,
+            LayoutOrder = 2,
+            Parent = card,
+        })
+        local barTrack = new("Frame", {
+            Size = UDim2.new(1, 0, 0, 3),
+            BackgroundColor3 = theme.Stroke,
+            BorderSizePixel = 0,
+            LayoutOrder = 3,
+        }, { corner(2) })
+        barTrack.Parent = card
+        local barFill = new("Frame", {
+            Size = UDim2.new(1, 0, 1, 0),
+            BackgroundColor3 = theme.Accent,
+            BorderSizePixel = 0,
+        }, { corner(2) })
+        barFill.Parent = barTrack
+
+        card.Parent = notifyHolder
+        tween(barFill, { Size = UDim2.new(0, 0, 1, 0) }, duration, Enum.EasingStyle.Linear)
+        task.delay(duration, function()
+            card:Destroy()
+        end)
+    end
+
+    -- Tabs ------------------------------------------------------------------
+    function window:AddTab(name)
+        local tab = {}
+
+        local button = new("TextButton", {
+            Size = UDim2.new(1, 0, 0, 34),
+            BackgroundColor3 = theme.Element,
+            BackgroundTransparency = 1,
+            AutoButtonColor = false,
+            Text = name,
+            Font = Enum.Font.GothamMedium,
+            TextSize = 13,
+            TextColor3 = theme.SubText,
+            TextXAlignment = Enum.TextXAlignment.Left,
+            BorderSizePixel = 0,
+            LayoutOrder = #tabs + 1,
+        }, { corner(6), padding(14, 0, 0, 0) })
+        button.Parent = sidebar
+
+        local indicator = new("Frame", {
+            Position = UDim2.new(0, 3, 0.5, -8),
+            Size = UDim2.fromOffset(3, 16),
+            BackgroundColor3 = theme.Accent,
+            BorderSizePixel = 0,
+            Visible = false,
+        }, { new("UICorner", { CornerRadius = UDim.new(1, 0) }) })
+        indicator.Parent = button
+
+        local page = new("ScrollingFrame", {
+            Size = UDim2.new(1, 0, 1, 0),
+            BackgroundTransparency = 1,
+            BorderSizePixel = 0,
+            ScrollBarThickness = 3,
+            ScrollBarImageColor3 = theme.Stroke,
+            CanvasSize = UDim2.new(),
+            AutomaticCanvasSize = Enum.AutomaticSize.Y,
+            Visible = false,
+        }, { padding(12, 12, 14, 12), listLayout(10) })
+        page.Parent = pages
+
+        tab.button, tab.page, tab.indicator = button, page, indicator
+        table.insert(tabs, tab)
+
+        button.MouseButton1Click:Connect(function()
+            selectTab(tab)
+        end)
+        if #tabs == 1 then
+            selectTab(tab)
+        end
+
+        local sectionOrder = 0
+
+        function tab:AddSection(title)
+            local section = {}
+            local order = 0
+            local function nextOrder()
+                order += 1
+                return order
+            end
+
+            sectionOrder += 1
+            local frame = new("Frame", {
+                Size = UDim2.new(1, 0, 0, 0),
+                AutomaticSize = Enum.AutomaticSize.Y,
+                BackgroundColor3 = theme.Surface,
+                BorderSizePixel = 0,
+                LayoutOrder = sectionOrder,
+            }, { corner(8), stroke(theme.Stroke), padding(10, 10, 10, 10), listLayout(6) })
+            frame.Parent = page
+
+            label({
+                Text = string.upper(title or "Section"),
+                Font = Enum.Font.GothamBold,
+                TextSize = 11,
+                TextColor3 = theme.Accent,
+                Size = UDim2.new(1, 0, 0, 16),
+                LayoutOrder = 0,
+                Parent = frame,
+            })
+
+            function section:AddLabel(text)
+                local l = label({
+                    Text = text or "",
+                    TextColor3 = theme.SubText,
+                    TextWrapped = true,
+                    Size = UDim2.new(1, 0, 0, 0),
+                    AutomaticSize = Enum.AutomaticSize.Y,
+                    LayoutOrder = nextOrder(),
+                    Parent = frame,
+                })
+                return {
+                    Set = function(_, newText)
+                        l.Text = newText
+                    end,
+                }
+            end
+
+            function section:AddButton(opts)
+                local btn = new("TextButton", {
+                    Size = UDim2.new(1, 0, 0, 34),
+                    BackgroundColor3 = theme.Element,
+                    AutoButtonColor = false,
+                    BorderSizePixel = 0,
+                    Text = opts.Name or "Button",
+                    Font = Enum.Font.GothamMedium,
+                    TextSize = 13,
+                    TextColor3 = theme.Text,
+                    LayoutOrder = nextOrder(),
+                }, { corner(6), stroke(theme.Stroke) })
+                btn.Parent = frame
+                hover(btn, theme.Element, theme.ElementHover)
+                btn.MouseButton1Click:Connect(function()
+                    tween(btn, { BackgroundColor3 = theme.Accent }, 0.08)
+                    task.delay(0.12, function()
+                        tween(btn, { BackgroundColor3 = theme.Element }, 0.2)
+                    end)
+                    safe(opts.Callback)
+                end)
+                return {
+                    SetText = function(_, text)
+                        btn.Text = text
+                    end,
+                }
+            end
+
+            function section:AddToggle(opts)
+                local flag, callback = opts.Flag, opts.Callback
+                local state = false
+
+                local row = new("TextButton", {
+                    Size = UDim2.new(1, 0, 0, 34),
+                    BackgroundColor3 = theme.Element,
+                    AutoButtonColor = false,
+                    BorderSizePixel = 0,
+                    Text = "",
+                    LayoutOrder = nextOrder(),
+                }, { corner(6), stroke(theme.Stroke) })
+                row.Parent = frame
+                hover(row, theme.Element, theme.ElementHover)
+
+                label({
+                    Text = opts.Name or "Toggle",
+                    Position = UDim2.new(0, 10, 0, 0),
+                    Size = UDim2.new(1, -62, 1, 0),
+                    Parent = row,
+                })
+
+                local pill = new("Frame", {
+                    Position = UDim2.new(1, -48, 0.5, -10),
+                    Size = UDim2.fromOffset(38, 20),
+                    BackgroundColor3 = theme.Stroke,
+                    BorderSizePixel = 0,
+                }, { new("UICorner", { CornerRadius = UDim.new(1, 0) }) })
+                pill.Parent = row
+                local knob = new("Frame", {
+                    Position = UDim2.new(0, 3, 0.5, -7),
+                    Size = UDim2.fromOffset(14, 14),
+                    BackgroundColor3 = Color3.new(1, 1, 1),
+                    BorderSizePixel = 0,
+                }, { new("UICorner", { CornerRadius = UDim.new(1, 0) }) })
+                knob.Parent = pill
+
+                local function apply(value, silent)
+                    state = value and true or false
+                    tween(pill, { BackgroundColor3 = state and theme.Accent or theme.Stroke })
+                    tween(knob, { Position = state and UDim2.new(0, 21, 0.5, -7) or UDim2.new(0, 3, 0.5, -7) })
+                    if flag then
+                        Library.Flags[flag] = state
+                    end
+                    if not silent then
+                        safe(callback, state)
+                    end
+                end
+
+                apply(opts.Default == true, true)
+                row.MouseButton1Click:Connect(function()
+                    apply(not state, false)
+                end)
+                if flag then
+                    Library._setters[flag] = function(v)
+                        apply(v == true, false)
+                    end
+                end
+                return {
+                    Set = function(_, v)
+                        apply(v, false)
+                    end,
+                    Get = function()
+                        return state
+                    end,
+                }
+            end
+
+            function section:AddSlider(opts)
+                local min, max = opts.Min or 0, opts.Max or 100
+                assert(max > min, "Volta slider: Max must be greater than Min")
+                local inc = opts.Increment or 1
+                local suffix = opts.Suffix or ""
+                local flag, callback = opts.Flag, opts.Callback
+                local value
+
+                local row = new("Frame", {
+                    Size = UDim2.new(1, 0, 0, 50),
+                    BackgroundColor3 = theme.Element,
+                    BorderSizePixel = 0,
+                    LayoutOrder = nextOrder(),
+                }, { corner(6), stroke(theme.Stroke) })
+                row.Parent = frame
+
+                label({
+                    Text = opts.Name or "Slider",
+                    Position = UDim2.new(0, 10, 0, 6),
+                    Size = UDim2.new(1, -90, 0, 18),
+                    Parent = row,
+                })
+                local valueLabel = label({
+                    TextColor3 = theme.SubText,
+                    TextXAlignment = Enum.TextXAlignment.Right,
+                    Position = UDim2.new(1, -90, 0, 6),
+                    Size = UDim2.new(0, 80, 0, 18),
+                    Parent = row,
+                })
+
+                local hit = new("Frame", {
+                    Position = UDim2.new(0, 10, 0, 28),
+                    Size = UDim2.new(1, -20, 0, 16),
+                    BackgroundTransparency = 1,
+                })
+                hit.Parent = row
+                local track = new("Frame", {
+                    Position = UDim2.new(0, 0, 0.5, -3),
+                    Size = UDim2.new(1, 0, 0, 6),
+                    BackgroundColor3 = theme.Stroke,
+                    BorderSizePixel = 0,
+                }, { new("UICorner", { CornerRadius = UDim.new(1, 0) }) })
+                track.Parent = hit
+                local fill = new("Frame", {
+                    Size = UDim2.new(0, 0, 1, 0),
+                    BackgroundColor3 = theme.Accent,
+                    BorderSizePixel = 0,
+                }, { new("UICorner", { CornerRadius = UDim.new(1, 0) }) })
+                fill.Parent = track
+
+                local function apply(v, silent)
+                    v = math.clamp(v, min, max)
+                    v = math.floor((v - min) / inc + 0.5) * inc + min
+                    v = math.clamp(tonumber(string.format("%.4f", v)), min, max)
+                    local changed = (v ~= value)
+                    value = v
+                    valueLabel.Text = tostring(v) .. suffix
+                    tween(fill, { Size = UDim2.new((v - min) / (max - min), 0, 1, 0) }, 0.06)
+                    if flag then
+                        Library.Flags[flag] = v
+                    end
+                    if changed and not silent then
+                        safe(callback, v)
+                    end
+                end
+
+                local dragging = false
+                local function setFromX(x)
+                    local width = track.AbsoluteSize.X
+                    if width <= 0 then
+                        return
+                    end
+                    apply(min + (max - min) * math.clamp((x - track.AbsolutePosition.X) / width, 0, 1), false)
+                end
+                hit.InputBegan:Connect(function(input)
+                    if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+                        dragging = true
+                        setFromX(input.Position.X)
+                    end
+                end)
+                connect(UserInputService.InputChanged, function(input)
+                    if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+                        setFromX(input.Position.X)
+                    end
+                end)
+                connect(UserInputService.InputEnded, function(input)
+                    if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+                        dragging = false
+                    end
+                end)
+
+                apply(opts.Default or min, true)
+                if flag then
+                    Library._setters[flag] = function(v)
+                        if type(v) == "number" then
+                            apply(v, false)
+                        end
+                    end
+                end
+                return {
+                    Set = function(_, v)
+                        apply(v, false)
+                    end,
+                    Get = function()
+                        return value
+                    end,
+                }
+            end
+
+            function section:AddDropdown(opts)
+                local ROW, ITEM, MAX_VISIBLE = 34, 28, 6
+                local options = opts.Options or {}
+                local flag, callback = opts.Flag, opts.Callback
+                local selected = nil
+                local open = false
+                local optionButtons = {}
+
+                local container = new("Frame", {
+                    Size = UDim2.new(1, 0, 0, ROW),
+                    BackgroundColor3 = theme.Element,
+                    BorderSizePixel = 0,
+                    ClipsDescendants = true,
+                    LayoutOrder = nextOrder(),
+                }, { corner(6), stroke(theme.Stroke) })
+                container.Parent = frame
+
+                local header = new("TextButton", {
+                    Size = UDim2.new(1, 0, 0, ROW),
+                    BackgroundTransparency = 1,
+                    Text = "",
+                    AutoButtonColor = false,
+                })
+                header.Parent = container
+                label({
+                    Text = opts.Name or "Dropdown",
+                    Position = UDim2.new(0, 10, 0, 0),
+                    Size = UDim2.new(0.5, -10, 1, 0),
+                    Parent = header,
+                })
+                local valueLabel = label({
+                    Text = "-",
+                    TextColor3 = theme.SubText,
+                    TextXAlignment = Enum.TextXAlignment.Right,
+                    Position = UDim2.new(0.5, 0, 0, 0),
+                    Size = UDim2.new(0.5, -30, 1, 0),
+                    Parent = header,
+                })
+                local arrow = label({
+                    Text = "v",
+                    TextColor3 = theme.SubText,
+                    TextXAlignment = Enum.TextXAlignment.Center,
+                    Position = UDim2.new(1, -26, 0, 0),
+                    Size = UDim2.fromOffset(16, ROW),
+                    Parent = header,
+                })
+
+                local list = new("ScrollingFrame", {
+                    Position = UDim2.new(0, 6, 0, ROW + 2),
+                    Size = UDim2.new(1, -12, 0, 0),
+                    BackgroundTransparency = 1,
+                    BorderSizePixel = 0,
+                    ScrollBarThickness = 3,
+                    ScrollBarImageColor3 = theme.Stroke,
+                    CanvasSize = UDim2.new(),
+                    AutomaticCanvasSize = Enum.AutomaticSize.Y,
+                }, { listLayout(2) })
+                list.Parent = container
+
+                local function setOpen(state)
+                    open = state
+                    local listHeight = math.min(#options, MAX_VISIBLE) * (ITEM + 2)
+                    list.Size = UDim2.new(1, -12, 0, listHeight)
+                    arrow.Text = state and "^" or "v"
+                    tween(container, { Size = UDim2.new(1, 0, 0, state and (ROW + 8 + listHeight) or ROW) }, 0.18)
+                end
+
+                local function choose(option, silent)
+                    selected = option
+                    valueLabel.Text = option ~= nil and tostring(option) or "-"
+                    if flag then
+                        Library.Flags[flag] = option
+                    end
+                    for _, b in ipairs(optionButtons) do
+                        tween(b, { TextColor3 = (b.Name == tostring(option)) and theme.Accent or theme.Text })
+                    end
+                    if not silent then
+                        safe(callback, option)
+                    end
+                end
+
+                local function rebuild(newOptions)
+                    for _, b in ipairs(optionButtons) do
+                        b:Destroy()
+                    end
+                    optionButtons = {}
+                    options = newOptions
+                    for index, option in ipairs(options) do
+                        local b = new("TextButton", {
+                            Name = tostring(option),
+                            Size = UDim2.new(1, -6, 0, ITEM),
+                            BackgroundColor3 = theme.Surface,
+                            AutoButtonColor = false,
+                            BorderSizePixel = 0,
+                            Text = tostring(option),
+                            Font = Enum.Font.GothamMedium,
+                            TextSize = 13,
+                            TextColor3 = (option == selected) and theme.Accent or theme.Text,
+                            LayoutOrder = index,
+                        }, { corner(5) })
+                        b.Parent = list
+                        hover(b, theme.Surface, theme.ElementHover)
+                        b.MouseButton1Click:Connect(function()
+                            choose(option, false)
+                            setOpen(false)
+                        end)
+                        table.insert(optionButtons, b)
+                    end
+                    if open then
+                        setOpen(true)
+                    end
+                end
+
+                header.MouseButton1Click:Connect(function()
+                    setOpen(not open)
+                end)
+
+                rebuild(options)
+                if opts.Default ~= nil then
+                    choose(opts.Default, true)
+                end
+                if flag then
+                    Library._setters[flag] = function(v)
+                        if table.find(options, v) then
+                            choose(v, false)
+                        end
+                    end
+                end
+                return {
+                    Set = function(_, v)
+                        choose(v, false)
+                    end,
+                    Get = function()
+                        return selected
+                    end,
+                    Refresh = function(_, newOptions)
+                        rebuild(newOptions)
+                    end,
+                }
+            end
+
+            function section:AddInput(opts)
+                local flag, callback = opts.Flag, opts.Callback
+
+                local row = new("Frame", {
+                    Size = UDim2.new(1, 0, 0, 34),
+                    BackgroundColor3 = theme.Element,
+                    BorderSizePixel = 0,
+                    LayoutOrder = nextOrder(),
+                }, { corner(6), stroke(theme.Stroke) })
+                row.Parent = frame
+
+                label({
+                    Text = opts.Name or "Input",
+                    Position = UDim2.new(0, 10, 0, 0),
+                    Size = UDim2.new(0.4, -10, 1, 0),
+                    Parent = row,
+                })
+                local box = new("TextBox", {
+                    Position = UDim2.new(0.4, 0, 0.5, -12),
+                    Size = UDim2.new(0.6, -8, 0, 24),
+                    BackgroundColor3 = theme.Background,
+                    BorderSizePixel = 0,
+                    Text = opts.Default or "",
+                    PlaceholderText = opts.Placeholder or "",
+                    PlaceholderColor3 = theme.SubText,
+                    TextColor3 = theme.Text,
+                    Font = Enum.Font.Gotham,
+                    TextSize = 13,
+                    TextXAlignment = Enum.TextXAlignment.Left,
+                    ClearTextOnFocus = false,
+                }, { corner(5), padding(8, 0, 8, 0) })
+                box.Parent = row
+
+                if flag then
+                    Library.Flags[flag] = box.Text
+                end
+                box.FocusLost:Connect(function(enterPressed)
+                    if flag then
+                        Library.Flags[flag] = box.Text
+                    end
+                    safe(callback, box.Text, enterPressed)
+                end)
+                if flag then
+                    Library._setters[flag] = function(v)
+                        if type(v) == "string" then
+                            box.Text = v
+                            Library.Flags[flag] = v
+                            safe(callback, v, false)
+                        end
+                    end
+                end
+                return {
+                    Set = function(_, v)
+                        box.Text = tostring(v)
+                        if flag then
+                            Library.Flags[flag] = box.Text
+                        end
+                    end,
+                    Get = function()
+                        return box.Text
+                    end,
+                }
+            end
+
+            function section:AddKeybind(opts)
+                local flag, callback = opts.Flag, opts.Callback
+                local key = opts.Default
+                local listening = false
+
+                local row = new("Frame", {
+                    Size = UDim2.new(1, 0, 0, 34),
+                    BackgroundColor3 = theme.Element,
+                    BorderSizePixel = 0,
+                    LayoutOrder = nextOrder(),
+                }, { corner(6), stroke(theme.Stroke) })
+                row.Parent = frame
+
+                label({
+                    Text = opts.Name or "Keybind",
+                    Position = UDim2.new(0, 10, 0, 0),
+                    Size = UDim2.new(1, -110, 1, 0),
+                    Parent = row,
+                })
+                local keyButton = new("TextButton", {
+                    Position = UDim2.new(1, -98, 0.5, -12),
+                    Size = UDim2.fromOffset(88, 24),
+                    BackgroundColor3 = theme.Background,
+                    BorderSizePixel = 0,
+                    AutoButtonColor = false,
+                    Font = Enum.Font.GothamMedium,
+                    TextSize = 12,
+                    TextColor3 = theme.SubText,
+                    Text = "None",
+                }, { corner(5) })
+                keyButton.Parent = row
+
+                local function setKey(newKey)
+                    key = newKey
+                    keyButton.Text = key and key.Name or "None"
+                    keyButton.TextColor3 = key and theme.Text or theme.SubText
+                    if flag then
+                        Library.Flags[flag] = key and key.Name or "None"
+                    end
+                end
+                setKey(key)
+
+                keyButton.MouseButton1Click:Connect(function()
+                    listening = true
+                    keyButton.Text = "..."
+                    keyButton.TextColor3 = theme.Accent
+                end)
+
+                connect(UserInputService.InputBegan, function(input, processed)
+                    if listening then
+                        if input.UserInputType == Enum.UserInputType.Keyboard then
+                            listening = false
+                            if input.KeyCode == Enum.KeyCode.Escape then
+                                setKey(nil)
+                            else
+                                setKey(input.KeyCode)
+                            end
+                        end
+                        return
+                    end
+                    if not processed and key and input.KeyCode == key then
+                        safe(callback, key)
+                    end
+                end)
+
+                if flag then
+                    Library._setters[flag] = function(v)
+                        local ok, resolved = pcall(function()
+                            return Enum.KeyCode[v]
+                        end)
+                        if ok and resolved and resolved ~= Enum.KeyCode.Unknown and resolved ~= Enum.KeyCode.None then
+                            setKey(resolved)
+                        else
+                            setKey(nil)
+                        end
+                    end
+                end
+                return {
+                    Set = function(_, newKey)
+                        setKey(newKey)
+                    end,
+                    Get = function()
+                        return key
+                    end,
+                }
+            end
+
+            return section
+        end
+
+        return tab
+    end
+
+    function window:Destroy()
+        for _, connection in ipairs(connections) do
+            connection:Disconnect()
+        end
+        connections = {}
+        gui:Destroy()
+        if shared.__VoltaWindow == window then
+            shared.__VoltaWindow = nil
+        end
+    end
+
+    shared.__VoltaWindow = window
+    return window
+end
+
+return Library
